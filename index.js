@@ -4995,6 +4995,8 @@ var GL = {
   buffers: [],
   mappedBuffers: {},
   freeBufferNames: [],
+  bufferCounter: 1,
+  syncCounter: 1,
   programs: [],
   framebuffers: [],
   renderbuffers: [],
@@ -5019,6 +5021,11 @@ var GL = {
     }
   },
   getNewId: table => {
+    var own = table === GL.buffers ? "bufferCounter" : table === GL.syncs ? "syncCounter" : 0;
+    if (own) {
+      while (table[GL[own]]) GL[own]++;
+      return GL[own]++;
+    }
     var ret = GL.counter++;
     for (var i = table.length; i < ret; i++) {
       table[i] = null;

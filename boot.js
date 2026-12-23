@@ -27,7 +27,7 @@
     Module.uewPresents = 0;
     var t = setInterval(function () { try { Module.uewPresents = Number(Module._arecomp_frame_count()); } catch (e) {} }, 100);
     window.addEventListener('game-ready', function () { clearInterval(t); for (var f in real) P[f] = real[f]; document.getElementById('canvas').focus(); }, { once: true });
-    var s = document.createElement('script'); s.src = 'index.js?v=e34613063a'; s.onerror = function () { L.fail('Could not download index.js. Refresh to try again.'); };
+    var s = document.createElement('script'); s.src = 'index.js?v=256ca73b4c'; s.onerror = function () { L.fail('Could not download index.js. Refresh to try again.'); };
     document.body.appendChild(s);
   }
 })();
