@@ -1,0 +1,263 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Cookie Run: Kingdom</title>
+<style>
+  html,body{margin:0;height:100%;background:#111;color:#ddd;font:13px/1.4 ui-monospace,monospace}
+  #wrap{display:flex;flex-direction:column;height:100%}
+  canvas{flex:1;min-height:0;width:100%;background:#000;outline:0}
+  pre#log{height:22%;margin:0;padding:6px 8px;overflow:auto;background:#161616;border-top:1px solid #333}
+  .nolog pre#log{display:none}
+  #logbtn{position:fixed;right:22px;bottom:calc(22% - 30px);z-index:5;padding:3px 9px;border:1px solid #555;border-radius:5px;background:#222;color:#ccc;font:12px ui-monospace,monospace;cursor:pointer;opacity:.85}
+  .nolog #logbtn{right:auto;left:0;bottom:0;padding:1px 6px;border-radius:0 5px 0 0;font-size:10px;opacity:.3}
+  #logbtn:hover{opacity:1}
+</style>
+</head>
+<body>
+<script src="loader.js?v=8608ad7fe3"></script>
+<div id="wrap">
+  <canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
+  <pre id="log"></pre>
+  <button id="logbtn" type="button" tabindex="-1"></button>
+</div>
+<script>
+/* Texture swizzle emulation. Unity's GLES3 renderer stores Alpha8 textures (font atlases) as R8 and sets
+ * TEXTURE_SWIZZLE_A = RED (R/G/B = ZERO) so shaders read the mask from alpha. WebGL2 has no texture swizzle:
+ * the parameter is ignored, alpha reads as 1 and every glyph draws as a solid box. When a texture gets that
+ * swizzle, its R8 storage is swapped for an unsized ALPHA texture (which samples as (0,0,0,a), the same
+ * result) under the same GL name, and later RED uploads to it are sent as ALPHA. */
+(function () {
+  var P = WebGL2RenderingContext.prototype;
+  var RED = 0x1903, ALPHA = 0x1906, R8 = 0x8229, TEX2D = 0x0DE1;
+  function bound(gl, target) { var u = gl.__unit || 0; return gl.__bt && gl.__bt[u + ':' + target]; }
+  var at = P.activeTexture; P.activeTexture = function (u) { this.__unit = u - this.TEXTURE0; return at.call(this, u); };
+  var bt = P.bindTexture; P.bindTexture = function (t, x) {
+    (this.__bt = this.__bt || {})[(this.__unit || 0) + ':' + t] = x; return bt.call(this, t, x); };
+  var ts = P.texStorage2D; P.texStorage2D = function (t, levels, ifmt, w, h) {
+    var x = bound(this, t); if (x) x.__st = {levels: levels, ifmt: ifmt, w: w, h: h};
+    var sw = x && x.__sw;
+    if (t === TEX2D && ifmt === R8 && sw && sw[3] === RED && sw[0] !== RED) {   /* swizzle set before storage */
+      for (var l = 0; l < levels; l++)
+        this.texImage2D(t, l, ALPHA, Math.max(1, w >> l), Math.max(1, h >> l), 0, ALPHA, this.UNSIGNED_BYTE, null);
+      this.texParameteri(t, this.TEXTURE_MAX_LEVEL, levels - 1);
+      x.__alpha = true; return;
+    }
+    return ts.call(this, t, levels, ifmt, w, h); };
+  function toAlpha(gl, target, tex) {
+    var st = tex.__st, nt = gl.createTexture();
+    bt.call(gl, target, nt);
+    for (var l = 0; l < st.levels; l++)
+      gl.texImage2D(target, l, ALPHA, Math.max(1, st.w >> l), Math.max(1, st.h >> l), 0, ALPHA, gl.UNSIGNED_BYTE, null);
+    nt.__alpha = true; nt.__st = st;
+    try {   /* point Emscripten's GL name at the new object */
+      for (var id in GL.textures) if (GL.textures[id] === tex) { GL.textures[id] = nt; nt.name = tex.name; }
+    } catch (e) {}
+    (gl.__bt = gl.__bt || {})[(gl.__unit || 0) + ':' + target] = nt;
+    return nt;
+  }
+  var tp = P.texParameteri; P.texParameteri = function (t, p, v) {
+    if (p >= 0x8E42 && p <= 0x8E45) {   /* TEXTURE_SWIZZLE_R/G/B/A */
+      var x = bound(this, t);
+      if (x) {
+        var sw = x.__sw = x.__sw || [0x1903, 0x1904, 0x1905, 0x1906];
+        sw[p - 0x8E42] = v;
+        if (t === TEX2D && !x.__alpha && x.__st && x.__st.ifmt === R8 && sw[3] === RED && sw[0] !== RED) {
+          toAlpha(this, t, x);
+        }
+      }
+    }
+    return tp.call(this, t, p, v);
+  };
+  var tsi = P.texSubImage2D; P.texSubImage2D = function () {
+    var a = Array.prototype.slice.call(arguments), x = bound(this, a[0]);
+    if (x && x.__alpha && a.length >= 9 && a[6] === RED) a[6] = ALPHA;
+    return tsi.apply(this, a); };
+  var ti = P.texImage2D; P.texImage2D = function () {
+    var a = Array.prototype.slice.call(arguments), x = bound(this, a[0]);
+    if (x && x.__alpha && a.length >= 9 && a[7] === RED) { a[2] = ALPHA; a[7] = ALPHA; }
+    return ti.apply(this, a); };
+})();
+</script>
+<script>
+  var logEl = document.getElementById('log');
+  var canvas = document.getElementById('canvas');
+  /* the log is also kept in localStorage: if the tab freezes and has to be closed, the next load shows it */
+  var KEY = 'androidrecomp-log', saved = [];
+  try {
+    var prev = localStorage.getItem(KEY);
+    if (prev) logEl.textContent = '----- log of the previous run (it did not finish cleanly) -----\n' + prev +
+                                  '\n----- new run -----\n';
+  } catch (e) {}
+  /* batched: a chatty game would otherwise rewrite the whole log pane and localStorage on every line (80% of the page thread) */
+  var pendingLog = [], logTimer = 0;
+  function flushLog() {
+    logTimer = 0; if (!pendingLog.length) return;
+    var chunk = pendingLog.join('\n') + '\n'; pendingLog = [];
+    var t = logEl.textContent + chunk; if (t.length > 60000) t = t.slice(-40000);
+    logEl.textContent = t; logEl.scrollTop = logEl.scrollHeight;
+    try { localStorage.setItem(KEY, saved.join('\n')); } catch (e) {}
+  }
+  function addLog(t) {
+    saved.push(t); if (saved.length > 400) saved.splice(0, 100);
+    if (pendingLog.length < 2000) pendingLog.push(t);
+    if (!logTimer) logTimer = setTimeout(flushLog, 500);
+  }
+  var cssW = 1, cssH = 1, pxW = 1, pxH = 1;
+  function fitCanvas() {          /* the game draws 16:9: the largest such picture that fits, centred */
+    var r = window.devicePixelRatio || 1;
+    canvas.style.cssText = '';
+    var W = canvas.clientWidth, H = canvas.clientHeight, k = Math.min(W / 16, H / 9);
+    cssW = Math.max(1, Math.round(16 * k)); cssH = Math.max(1, Math.round(9 * k));
+    canvas.style.cssText = 'flex:none;width:' + cssW + 'px;height:' + cssH + 'px;margin:' + Math.floor((H - cssH) / 2) + 'px auto ' + Math.ceil((H - cssH) / 2) + 'px';
+    /* once the game runs it keeps the pixel size it started with (it cannot follow a change); only the picture is scaled */
+    if (window.Module && Module._arecomp_resize) return;
+    pxW = Math.max(1, Math.round(cssW * r)); pxH = Math.max(1, Math.round(cssH * r));
+    try { canvas.width = pxW; canvas.height = pxH; } catch (e) {}   /* throws once transferred to OffscreenCanvas */
+  }
+  /* the console can be hidden with its button or the ` key; the choice is remembered */
+  var logBtn = document.getElementById('logbtn');
+  function showLog(on) {
+    document.documentElement.classList.toggle('nolog', !on); logBtn.textContent = on ? 'Hide console (`)' : '\u25b4'; logBtn.title = (on ? 'Hide' : 'Show') + ' console (` key)';
+    try { localStorage.setItem('crk.console', on ? '1' : '0'); } catch (e) {}
+    if (on) logEl.scrollTop = logEl.scrollHeight;
+  }
+  function toggleLog() { showLog(document.documentElement.classList.contains('nolog')); fitCanvas(); canvas.focus(); }
+  logBtn.addEventListener('click', toggleLog);
+  window.addEventListener('keydown', function (e) { if (e.code === 'Backquote' && !e.repeat && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); toggleLog(); } });
+  showLog((function () { try { return localStorage.getItem('crk.console') === '1'; } catch (e) { return false; } })());
+  fitCanvas();
+  var rzT;
+  window.addEventListener('resize', function () { clearTimeout(rzT); rzT = setTimeout(fitCanvas, 150); });
+
+  /* ---- input: pointer (mouse+touch unified) and keyboard -> exported C. Coords are mapped to surface pixels.
+   * Action codes match the Android/Titan native: 0 down, 1 up, 3 move. */
+  function sendPointer(action, e, id) {
+    var rect = canvas.getBoundingClientRect();
+    var sx = pxW / (rect.width || 1), sy = pxH / (rect.height || 1);
+    var x = Math.round((e.clientX - rect.left) * sx), y = Math.round((e.clientY - rect.top) * sy);
+    try { if (Module._arecomp_input_pointer) Module._arecomp_input_pointer(action, x, y, id | 0); } catch (err) {}
+  }
+  var downId = -1;
+  canvas.addEventListener('pointerdown', function (e) { canvas.focus(); downId = e.pointerId; try { canvas.setPointerCapture(e.pointerId); } catch (x) {} sendPointer(0, e, e.pointerId); e.preventDefault(); });
+  canvas.addEventListener('pointermove', function (e) { if (e.pointerId === downId || e.pressure > 0 || e.buttons) sendPointer(3, e, e.pointerId); });
+  function up(e) { if (e.pointerId === downId) downId = -1; sendPointer(1, e, e.pointerId); }
+  canvas.addEventListener('pointerup', up);
+  canvas.addEventListener('pointercancel', up);
+  /* keys go to the game wherever the focus is, except while typing. Each one is let go when it comes up, when the
+   * window loses the focus or when a text field opens, so that nobody keeps walking. */
+  var held = {}, ALSO = { 37: 65, 38: 87, 39: 68, 40: 83 };       /* the arrows walk too: they also press A, W, D, S */
+  /* the mini-games with two buttons (Module.crkTwoButtons, crk-square.js) take D for left and F for right: there A, D and the arrows are translated */
+  var TWO = { 37: 68, 65: 68, 39: 70, 68: 70 }, sent = {};
+  function press(down, k) {
+    var to = down ? (Module.crkTwoButtons && TWO[k] ? [TWO[k]] : ALSO[k] ? [k, ALSO[k]] : [k]) : sent[k] || [k];
+    if (down) sent[k] = to; else delete sent[k];
+    to.forEach(function (x) { sendKey(down, x); });
+  }
+  /* F1 shows the keys (the game's own display of them is not in the Android version) */
+  function keyHelp() {
+    var h = document.getElementById('keyhelp'); if (h) { h.remove(); return; }
+    h = document.createElement('div'); h.id = 'keyhelp';
+    h.style.cssText = 'position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);background:rgba(40,24,18,.94);color:#fff;font:15px/1.7 system-ui,sans-serif;padding:16px 24px;border-radius:14px;z-index:50;white-space:pre;cursor:pointer';
+    h.textContent = 'Keys\n\nWalk\t\tW A S D or arrows\nJump\t\tJ\nSlide\t\tK\nTalk / use\tSpace, left Alt\nSkills\t\t1 2 3 4 5\nTreasures\tQ W E\nMini-games\tA D or arrows, J, K\nCandy cane\tSpace\nRace items\tSpace, left Alt\nBack\t\tEsc\nConsole\t\t`\n\nF1 closes this'; h.style.tabSize = 6;
+    h.onclick = keyHelp; document.body.appendChild(h);
+  }
+  function sendKey(down, k) { if (!!held[k] === !!down) return; if (down) held[k] = 1; else delete held[k]; try { if (Module._arecomp_input_key) Module._arecomp_input_key(down, k); } catch (x) {} }
+  function typing(e) { return /^(INPUT|TEXTAREA|SELECT)$/.test((e.target || {}).tagName || ''); }
+  function letGo() { Object.keys(held).forEach(function (k) { sendKey(0, +k); }); }
+  window.addEventListener('keydown', function (e) {
+    if (typing(e) || e.metaKey || e.ctrlKey || e.code === 'Backquote') return;
+    if (/^(Arrow|Space|Tab|Backspace|Quote|Slash|Alt|F1$)/.test(e.code)) e.preventDefault();       /* the page itself must not scroll or move on */
+    if (e.code === 'F1') { if (!e.repeat) keyHelp(); return; }
+    if (!e.repeat) press(1, e.keyCode);
+  });
+  window.addEventListener('keyup', function (e) { press(0, e.keyCode); if (e.key === 'Meta') letGo(); });      /* a Mac reports no other key-ups while Cmd is down */
+  window.addEventListener('blur', letGo);
+  document.addEventListener('focusin', function (e) { if (typing(e)) letGo(); });
+  /* ---- soft keyboard: when the game opens one (Unity's showSoftInput) this invisible edit field takes the focus, which also
+   * brings up the on-screen keyboard on phones. The game draws the text itself; every change is reported to it. */
+  window.arecompText = (function () {
+    var el = document.createElement('input'), active = false;
+    el.id = 'softinput'; el.autocomplete = 'off'; el.spellcheck = false; el.setAttribute('autocapitalize', 'off');
+    el.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;border:0;padding:0;font-size:16px;pointer-events:none';
+    document.body.appendChild(el);
+    function report(what) {
+      var s = el.selectionStart || 0, e = el.selectionEnd || 0;
+      try { Module.ccall('arecomp_input_text', null, ['number', 'string', 'number', 'number'], [what, el.value, s, e - s]); } catch (x) { addLog('[web] text input: ' + x); }
+    }
+    function close(what) { if (!active) return; active = false; report(what); el.blur(); canvas.focus(); }
+    el.addEventListener('input', function () { if (active) report(0); });
+    el.addEventListener('keydown', function (e) {
+      e.stopPropagation();
+      if (e.isComposing) return;
+      if (e.key === 'Enter') { e.preventDefault(); close(1); } else if (e.key === 'Escape') { e.preventDefault(); close(2); }
+    });
+    return {
+      show: function (text, type, multiline, secure, limit) {
+        el.type = secure ? 'password' : 'text'; el.inputMode = ['text', 'text', 'decimal', 'url', 'numeric', 'tel', 'text', 'email'][type] || 'text';
+        if (limit > 0) el.maxLength = limit; else el.removeAttribute('maxlength');
+        el.value = text; active = true; el.focus({ preventScroll: true });
+        try { el.setSelectionRange(text.length, text.length); } catch (x) {}
+      },
+      hide: function () { active = false; el.blur(); },
+      set: function (text) { if (el.value !== text) el.value = text; },
+      refocus: function () { if (active) el.focus({ preventScroll: true }); }   /* phones only open their keyboard from a tap */
+    };
+  })();
+  canvas.addEventListener('pointerup', function () { setTimeout(window.arecompText.refocus, 0); });
+  canvas.style.touchAction = 'none';
+  if (typeof SharedArrayBuffer === 'undefined' || !self.crossOriginIsolated)
+    addLog('[web] note: this page is not cross-origin isolated, so a build with threads cannot start. Open it with ' +
+           'the PLAY button of AndroidRecomp (its server sends the COOP/COEP headers threads need).');
+  var crashed = false;
+  window.addEventListener('beforeunload', function () { if (!crashed) try { localStorage.removeItem(KEY); } catch (e) {} });
+  function crash(what) {
+    if (crashed) return; crashed = true;
+    addLog('[web] ERROR: ' + what);
+    try { if (Module._arecomp_dump_recent) Module._arecomp_dump_recent(); } catch (e) {}
+    try { addLog('[web] frames rendered before the error: ' + Module._arecomp_frame_count()); } catch (e) {}
+    addLog('[web] copy this whole log and send it');
+    /* A known intermittent crash happens while the game loads its data tables on several threads (a race in the
+     * il2cpp runtime). Saves live in IndexedDB and survive a reload, so during loading the page restarts itself,
+     * up to 3 times in a row; the count resets once a run gets well past loading. */
+    var f = 0; try { f = Module._arecomp_frame_count(); } catch (e) {}
+    var n = +(sessionStorage.getItem('crk.autoretry') || 0);
+    if (f < 3000 && n < 3) {
+      sessionStorage.setItem('crk.autoretry', String(n + 1));
+      addLog('[web] crash during loading: restarting automatically (' + (n + 1) + '/3)');
+      setTimeout(function () { location.reload(); }, 1500);
+    } else if (window.PortLoader) PortLoader.fail('The game stopped: ' + String(what).split('\n')[0].slice(0, 200) + ' Refresh to try again.');
+  }
+  window.addEventListener('error', function (e) { crash((e.error && e.error.stack) || e.message); });
+  window.addEventListener('unhandledrejection', function (e) { crash((e.reason && e.reason.stack) || String(e.reason)); });
+  var Module = {
+    canvas: canvas,
+    print: function (t) { console.log(t); addLog(t); },
+    printErr: function (t) { console.warn(t); addLog(t); },
+    onAbort: function (w) { crash('abort: ' + w); },
+  };
+  /* heartbeat: says whether frames keep coming (if the tab freezes, the last log line is where it got stuck) */
+  var lastFrames = -1, still = 0;
+  setInterval(function () {
+    if (crashed || !Module._arecomp_frame_count) return;
+    var f; try { f = Module._arecomp_frame_count(); } catch (e) { return; }   /* not ready yet */
+    if (f > 6000) try { sessionStorage.removeItem('crk.autoretry'); } catch (e) {}
+    if (f === lastFrames && f > 0) { if (++still === 5) addLog('[web] no new frame for 5 s (frame ' + f + ')'); }
+    else still = 0;
+    lastFrames = f;
+  }, 1000);
+</script>
+<script src="crk-server.js?v=eb12f01fb8"></script>
+<script src="crk-square.js?v=df7651a11a"></script>
+<script src="crk-extra.js?v=15ee71dc82"></script>
+<script src="crk-talk.js?v=f13c53be69"></script>
+<script src="crk-dungeon.js?v=50f2e84b6a"></script>
+<script src="crk-social.js?v=608385f8ff"></script>
+<script src="crk-audio.js?v=b5dc7dd990"></script>
+<script src="crk-video.js?v=ca8cceae4f"></script>
+<script src="parts.js?v=75081eb663"></script>
+<script src="boot.js?v=10b88737c0"></script>
+</body>
+</html>
